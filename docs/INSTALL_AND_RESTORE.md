@@ -234,6 +234,13 @@ The installer also corrects a packaged Moonraker path bug found in firmware
 `/usr/share` instead of only `/usr/share/moonraker`. The repair preserves the
 read-only Klipper roots and is applied only when that exact layout is detected.
 
+**Firmware compatibility log:**
+
+| Firmware | Result |
+| --- | --- |
+| `V1.1.6.4` | Introduced the Moonraker reserved-path bug above; otherwise clean. |
+| `V1.1.7.0` | No new breakage. Contract check, sync check, camera, and all bridge services passed unchanged after the upgrade (validated via a local `local_ota_update.sh` sideload ahead of the Creality Cloud rollout). |
+
 If the firmware removed bridge files or certificates, reapply from the repo
 with the same certificate basename used by the existing installation:
 
