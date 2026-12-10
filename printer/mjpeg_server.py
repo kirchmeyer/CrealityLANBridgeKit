@@ -73,6 +73,10 @@ WIDTH = int(os.environ.get("MJPEG_WIDTH", "1280"))
 HEIGHT = int(os.environ.get("MJPEG_HEIGHT", "720"))
 FPS = int(os.environ.get("MJPEG_FPS", "15"))
 QUALITY = int(os.environ.get("MJPEG_QUALITY", "5"))
+# How long to keep transcoding after the last request before stopping ffmpeg.
+# The RTSP->MJPEG transcode is CPU-heavy on this hardware, so it only runs
+# while something is actually asking for frames.
+IDLE_TIMEOUT = float(os.environ.get("MJPEG_IDLE_TIMEOUT", "15"))
 
 # Shared state
 frame_lock = threading.Lock()
@@ -80,6 +84,22 @@ latest_frame = b""
 frame_cond = threading.Condition(frame_lock)
 clients_lock = threading.Lock()
 client_count = 0
+demand_lock = threading.Lock()
+last_demand_ts = 0.0
+
+
+def mark_demand():
+    global last_demand_ts
+    with demand_lock:
+        last_demand_ts = time.time()
+
+
+def has_demand():
+    with demand_lock:
+        recent = (time.time() - last_demand_ts) < IDLE_TIMEOUT
+    with clients_lock:
+        streaming = client_count > 0
+    return recent or streaming
 
 
 def find_jpeg_frames(stream):
@@ -135,6 +155,9 @@ def ffmpeg_reader():
             "-",
         ]
     while True:
+        if not has_demand():
+            time.sleep(0.5)
+            continue
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -142,14 +165,28 @@ def ffmpeg_reader():
                 stderr=subprocess.DEVNULL,
                 bufsize=0,
             )
-            for frame in find_jpeg_frames(proc.stdout):
-                with frame_cond:
-                    latest_frame = frame
-                    frame_cond.notify_all()
-            proc.wait()
+            logger.info("ffmpeg transcode started")
+            try:
+                for frame in find_jpeg_frames(proc.stdout):
+                    with frame_cond:
+                        latest_frame = frame
+                        frame_cond.notify_all()
+                    if not has_demand():
+                        break
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+                else:
+                    proc.wait()
+                logger.info("ffmpeg transcode stopped (idle)")
         except Exception:
             logger.exception("ffmpeg reader error")
-        time.sleep(1)
+            time.sleep(1)
 
 
 class MJPEGHandler(http.server.BaseHTTPRequestHandler):
@@ -164,12 +201,16 @@ class MJPEGHandler(http.server.BaseHTTPRequestHandler):
         if not (self.path.startswith("/cam.mjpg") or self.path.startswith("/cam.jpg")):
             self.send_error(404)
             return
+        mark_demand()
 
         # Single-frame request vs stream
         accept = self.headers.get("Accept", "")
         is_snapshot = self.path.startswith("/cam.jpg") or ("multipart" not in accept and "image" in accept)
         if is_snapshot:
-            with frame_lock:
+            with frame_cond:
+                if not latest_frame:
+                    # ffmpeg was idle; give it a moment to spin back up.
+                    frame_cond.wait(timeout=5.0)
                 frame = latest_frame
             if not frame:
                 self.send_error(503)
@@ -228,13 +269,10 @@ class ReusableTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 
 def main():
+    # The reader thread stays mostly idle; it only spins up ffmpeg once a
+    # request calls mark_demand(), so there's no frame to wait for here.
     reader = threading.Thread(target=ffmpeg_reader, daemon=True)
     reader.start()
-
-    # Wait for first frame
-    deadline = time.time() + 10
-    while time.time() < deadline and not latest_frame:
-        time.sleep(0.1)
 
     server = ReusableTCPServer((BIND, PORT), MJPEGHandler)
     logger.info(
